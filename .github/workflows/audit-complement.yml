@@ -1,0 +1,194 @@
+name: Supplementary license and security audit (no build)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  documentary-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Inspect pinned source archives and query advisories
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re, subprocess, tarfile, tempfile, urllib.request, zipfile
+          from collections import Counter
+          from urllib.parse import urlparse
+
+          REV = "fab30a46491a40f5e4c968b80e8a59acbbb91b53"
+          EMSDK = "c0bb220cb6e6f4e0fabb6f6db9efd53390ef5e56"
+          EMVER = "4.0.23"
+          OUT = pathlib.Path("evidence")
+          OUT.mkdir(exist_ok=True)
+          SOURCES = {'abseil_cpp': {'url': 'https://github.com/abseil/abseil-cpp/archive/refs/tags/20250814.0.zip', 'sha256': 'b2bdcf6682d8cb53df365bcc5d6c318a22e55821d9978a10fdb61404c026daff'}, 'date': {'url': 'https://github.com/HowardHinnant/date/archive/refs/tags/v3.0.1.zip', 'sha256': 'f4300b96f7a304d4ef9bf6e0fa3ded72159f7f2d0f605bdde3e030a0dba7cf9f'}, 'dlpack': {'url': 'https://github.com/dmlc/dlpack/archive/84d107bf416c6bab9ae68ad285876600d230490d.zip', 'sha256': 'a4539950e437dbd65945d15ccf73308bce459359f0a18b154e2a89964a9ba557'}, 'eigen': {'url': 'https://github.com/eigen-mirror/eigen/archive/bc3b39870ecb690a623a3f49149a358b95c5781d/eigen-bc3b39870ecb690a623a3f49149a358b95c5781d.zip', 'sha256': '851549d5c28971ba2ed322e764f3c05929235d37187caa252f0019e9755c6b89'}, 'flatbuffers': {'url': 'https://github.com/google/flatbuffers/archive/refs/tags/v23.5.26.zip', 'sha256': '57bd580c0772fd1a726c34ab8bf05325293bc5f9c165060a898afa1feeeb95e1'}, 'fp16': {'url': 'https://github.com/Maratyszcza/FP16/archive/0a92994d729ff76a58f692d3028ca1b64b145d91.zip', 'sha256': 'e66e65515fa09927b348d3d584c68be4215cfe664100d01c9dbc7655a5716d70'}, 'fxdiv': {'url': 'https://github.com/Maratyszcza/FXdiv/archive/63058eff77e11aa15bf531df5dd34395ec3017c8.zip', 'sha256': '3d7b0e9c4c658a84376a1086126be02f9b7f753caa95e009d9ac38d11da444db'}, 'googlexnnpack': {'url': 'https://github.com/google/XNNPACK/archive/3cf85e705098622d59056dcb8f5f963ea7bb0a00.zip', 'sha256': 'e4af7bc17f1e0bce0e83098af24c3c3c2ade70351c2e29318aff1404a8974544'}, 'json': {'url': 'https://github.com/nlohmann/json/archive/refs/tags/v3.11.3.zip', 'sha256': '04022b05d806eb5ff73023c280b68697d12b93e1b7267a0b22a1a39ec7578069'}, 'microsoft_gsl': {'url': 'https://github.com/microsoft/GSL/archive/refs/tags/v4.2.1.zip', 'sha256': 'c9291d95f5f6e5c561990d06a589b01d89e553d0f366f0ce723dd1788e7a6076'}, 'mp11': {'url': 'https://github.com/boostorg/mp11/archive/refs/tags/boost-1.82.0.zip', 'sha256': '81431bdc44c439a324e02c07ed067f8f556419fd86f2d8b486ff568df6aac899'}, 'onnx': {'url': 'https://github.com/onnx/onnx/archive/refs/tags/v1.23.2.zip', 'sha256': '8e1d61e61314c15fcb5a0b2ee512e7113428a47b4e7f0e525e22e9300981f938'}, 'protobuf': {'url': 'https://github.com/protocolbuffers/protobuf/releases/download/v33.6/protobuf-33.6.tar.gz', 'sha256': '16498d7dc7967e9b100632138babd4b86b61592beeccdd556f67539d9c231355'}, 'psimd': {'url': 'https://github.com/Maratyszcza/psimd/archive/072586a71b55b7f8c584153d223e95687148a900.zip', 'sha256': 'dc615342bcbe51ca885323e51b68b90ed9bb9fa7df0f4419dbfa0297d5e837b7'}, 'pthreadpool': {'url': 'https://github.com/google/pthreadpool/archive/dcc9f28589066af0dbd4555579281230abbf74dd.zip', 'sha256': 'b193fcb18abf0d5bdb989968ccd8e274ae0ce8d89b0f1a61763582fb716b259c'}, 'pytorch_cpuinfo': {'url': 'https://github.com/pytorch/cpuinfo/archive/66ee79c038d70dad9f08705b2c9b3e58f6d8f512.zip', 'sha256': 'b93044263ee072e9be3577bda52f48d5a4dd9fcb80091529471c8d2bfe59219d'}, 're2': {'url': 'https://github.com/google/re2/archive/refs/tags/2024-07-02.zip', 'sha256': 'a835fe55fbdcd8e80f38584ab22d0840662c67f2feb36bd679402da9641dc71e'}, 'safeint': {'url': 'https://github.com/dcleblanc/SafeInt/archive/refs/tags/3.0.28.zip', 'sha256': '3ffbd9a2fdff45da77da3e7269e9aa512ea43bed5c38ce8fd8f3d1068a032c3f'}}
+          LIMIT = 2_000_000
+          legal = re.compile(r"^(?:licen[cs]e|copying|copyright|notice|third.?party.?notices?|patents|legal)(?:[._-].*)?$", re.I)
+          risk = re.compile(r"\b(?:GNU\s+(?:(?:Affero|Lesser|Library)\s+)?General\s+Public\s+License|(?:AGPL|LGPL|GPL)(?:[- ](?:[123](?:\.\d)?(?:-only|-or-later)?|v[123]))?|Microsoft\s+Public\s+License|MS-PL|CC-BY-NC(?:-SA|-ND)?|CC-BY-SA|non[- ]commercial|research\s+only|all\s+rights\s+reserved)\b", re.I)
+          # "All rights reserved" alone is common in permissive licenses; omit that match.
+          exts = {".c",".cc",".cpp",".cxx",".h",".hh",".hpp",".hxx",".inl",".inc",".ipp",".tcc",".s",".asm",".cmake",".js",".mjs",".ts",".py",".rs",".txt",".md",".rst",".json",".xml",".yaml",".yml",".sh",".bzl",".bazel",".proto",".wgsl",".glsl",".cu",".cuh",".java",".swift",".m",".mm",".def"}
+          def save(name, value):
+              (OUT/name).write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
+          def req(url, payload=None):
+              headers={"User-Agent":"documentary-source-audit/2.0"}
+              if payload is not None:
+                  headers["Content-Type"]="application/json"
+                  payload=json.dumps(payload).encode()
+              return urllib.request.urlopen(urllib.request.Request(url, data=payload, headers=headers), timeout=90)
+          def readurl(url):
+              with req(url) as r: return r.read()
+          def download(url,path,expected=None):
+              h=hashlib.sha256(); total=0
+              with req(url) as r, path.open("wb") as f:
+                  while chunk:=r.read(1024*1024):
+                      total+=len(chunk)
+                      if total>500_000_000: raise ValueError("archive size limit")
+                      h.update(chunk); f.write(chunk)
+              if expected and h.hexdigest()!=expected: raise ValueError("SHA256 mismatch")
+              return h.hexdigest()
+          def textfile(path):
+              p=pathlib.PurePosixPath(path)
+              return legal.fullmatch(p.name) or p.suffix.lower() in exts or not p.suffix
+          def scan(items):
+              hits=[]; licenses={}; skipped=[]; files=0; counters=Counter()
+              for name,size,reader in items:
+                  if not textfile(name) or size==0: continue
+                  if size>LIMIT:
+                      skipped.append({"path":name,"bytes":size,"reason":"size limit"})
+                      continue
+                  raw=reader()
+                  if b"\0" in raw[:8192]:
+                      skipped.append({"path":name,"bytes":size,"reason":"binary"})
+                      continue
+                  txt=raw.decode("utf-8","replace")
+                  files+=1
+                  if legal.fullmatch(pathlib.PurePosixPath(name).name):
+                      licenses[name]=txt
+                  for i,line in enumerate(txt.splitlines(),1):
+                      matches=[m.group(0) for m in risk.finditer(line) if m.group(0).lower()!="all rights reserved"]
+                      if matches:
+                          counters.update(matches)
+                          hits.append({"path":name,"line":i,"text":line.strip()[:350],"matches":matches})
+              return {"files_scanned":files,"flags":hits,"flag_counts":dict(counters),"license_files":licenses,"skipped":skipped}
+          def archive_scan(path):
+              if zipfile.is_zipfile(path):
+                  with zipfile.ZipFile(path) as z:
+                      return scan((i.filename,i.file_size,lambda i=i: z.read(i)) for i in z.infolist() if not i.is_dir())
+              with tarfile.open(path,"r:*") as t:
+                  def items():
+                      for m in t:
+                          if m.isfile():
+                              def read(m=m):
+                                  with t.extractfile(m) as f: return f.read()
+                              yield m.name,m.size,read
+                  return scan(items())
+          def git_commit(repo, ref):
+              if re.fullmatch(r"[0-9a-f]{40}",ref): return ref
+              out=subprocess.check_output(["git","ls-remote",repo,"refs/tags/"+ref,"refs/tags/"+ref+"^{}"],text=True,timeout=60)
+              lines=[x.split() for x in out.splitlines() if x.strip()]
+              for sha,name in lines:
+                  if name.endswith("^{}"): return sha
+              if lines: return lines[0][0]
+              raise ValueError("tag not resolved: "+ref)
+          def repo_ref(url):
+              # pinned URL formats from the already-audited dependency manifest
+              path=urlparse(url).path.split("/")
+              repo="https://github.com/"+"/".join(path[1:3])+".git"
+              if "/archive/refs/tags/" in url: ref=url.split("/archive/refs/tags/")[1].removesuffix(".zip").removesuffix(".tar.gz")
+              elif "/releases/download/" in url: ref=url.split("/releases/download/")[1].split("/")[0]
+              else: ref=re.search(r"/archive/([0-9a-f]{40})(?:/|\.|$)",url).group(1)
+              return repo,ref
+          results=[]; commits=[]
+          with tempfile.TemporaryDirectory() as temp:
+              root=pathlib.Path(temp)
+              for name,item in sorted(SOURCES.items()):
+                  result={"name":name,"url":item["url"],"expected_sha256":item["sha256"]}
+                  try:
+                      f=root/(name+".archive")
+                      result["sha256"]=download(item["url"],f,item["sha256"])
+                      result.update(archive_scan(f))
+                      result["status"]="scanned"
+                  except Exception as e:
+                      result["status"]="error";result["error"]=str(e)
+                  finally:
+                      (root/(name+".archive")).unlink(missing_ok=True)
+                  try:
+                      repo,ref=repo_ref(item["url"])
+                      result["repo"]=repo;result["ref"]=ref
+                      result["commit"]=git_commit(repo,ref)
+                      commits.append((name,result["commit"]))
+                  except Exception as e:
+                      result["commit_error"]=str(e)
+                  save(name+".json",result)
+                  results.append({k:v for k,v in result.items() if k not in ("flags","license_files","skipped")}|{"flag_lines":len(result.get("flags",[])),"skipped_files":len(result.get("skipped",[]))})
+                  print(name,result["status"],"flags",len(result.get("flags",[])),flush=True)
+
+              # Emscripten: exact version from ORT's build_args and pinned SDK manifest.
+              try:
+                  sdk_manifest=json.loads(readurl("https://raw.githubusercontent.com/emscripten-core/emsdk/"+EMSDK+"/emscripten-releases-tags.json"))
+                  release=sdk_manifest["releases"][EMVER]
+                  save("emsdk-release.json",{"sdk_commit":EMSDK,"version":EMVER,"release_revision":release})
+                  # Inspect the tagged source; retain notices. This is not an attestation of the SDK binary.
+                  ec=git_commit("https://github.com/emscripten-core/emscripten.git",EMVER)
+                  url="https://github.com/emscripten-core/emscripten/archive/"+ec+".zip"
+                  f=root/"emscripten.zip"
+                  sha=download(url,f)
+                  data=archive_scan(f)
+                  data.update({"status":"scanned","version":EMVER,"commit":ec,"sha256":sha,"url":url})
+                  save("emscripten.json",data)
+                  commits.append(("emscripten",ec))
+                  f.unlink()
+              except Exception as e: save("emscripten-error.json",{"error":str(e)})
+
+              # Query OSV using actual source commits; zero results are not a security certification.
+              commits.append(("onnxruntime",REV))
+              try:
+                  queries=[{"commit":c} for n,c in commits]
+                  with req("https://api.osv.dev/v1/querybatch",{"queries":queries}) as r: data=json.load(r)
+                  if len(data.get("results",[]))!=len(queries): raise ValueError("Unexpected OSV response count")
+                  save("osv-commits.json",[{"name":n,"commit":c,"response":v} for (n,c),v in zip(commits,data["results"])])
+                  ids=sorted({v["id"] for x in data["results"] for v in x.get("vulns",[])})
+                  details={}
+                  for vid in ids:
+                      try: details[vid]=json.loads(readurl("https://api.osv.dev/v1/vulns/"+vid))
+                      except Exception as e: details[vid]={"error":str(e)}
+                  save("osv-details.json",details)
+              except Exception as e: save("osv-error.json",{"error":str(e)})
+
+              # Audit exact runtime JS dependency candidates, with protobufjs updated.
+              # No source scripts or package installation; common is built from local source.
+              try:
+                  base="https://raw.githubusercontent.com/microsoft/onnxruntime/"+REV+"/"
+                  manifest=json.loads(readurl(base+"js/web/package.json"))
+                  lock=json.loads(readurl(base+"js/web/package-lock.json"))
+                  common=json.loads(readurl(base+"js/common/package.json"))
+                  deps={n:lock["packages"]["node_modules/"+n]["version"] for n in manifest["dependencies"] if n!="onnxruntime-common"}
+                  deps["protobufjs"]="7.6.6"
+                  save("js-runtime-candidate.json",{"dependencies":deps,"excluded_local_common":common.get("dependencies",{}),"note":"Candidate runtime resolution, not final build lock; common is local source."})
+                  if common.get("dependencies"): raise ValueError("Unexpected common runtime dependencies; manual review required")
+                  w=root/"npm-audit";w.mkdir()
+                  (w/"package.json").write_text(json.dumps({"name":"ort-runtime-audit","version":"1.0.0","private":True,"dependencies":deps}),encoding="utf-8")
+                  r=subprocess.run(["npm","install","--package-lock-only","--ignore-scripts","--no-audit","--no-fund","--registry=https://registry.npmjs.org"],cwd=w,capture_output=True,text=True,timeout=240)
+                  save("npm-resolve-status.json",{"returncode":r.returncode,"stdout":r.stdout,"stderr":r.stderr})
+                  if r.returncode!=0: raise ValueError("npm lock resolution failed")
+                  if (w/"node_modules").exists(): raise ValueError("Unexpected node_modules")
+                  (OUT/"js-runtime-package-lock.json").write_bytes((w/"package-lock.json").read_bytes())
+                  r=subprocess.run(["npm","audit","--package-lock-only","--ignore-scripts","--json","--registry=https://registry.npmjs.org"],cwd=w,capture_output=True,text=True,timeout=180)
+                  save("npm-audit-status.json",{"returncode":r.returncode,"stderr":r.stderr})
+                  try: save("npm-audit.json",json.loads(r.stdout))
+                  except Exception: save("npm-audit-error.json",{"stdout":r.stdout})
+              except Exception as e: save("npm-error.json",{"error":str(e)})
+
+          save("summary.json",{"revision":REV,"scope":"supplementary source and runtime dependency audit; not a final SBOM","results":results})
+          PY
+      - name: Upload supplementary evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: source-audit-complement-132
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 1
