@@ -1,0 +1,114 @@
+name: Audit source dependencies (no build)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  source-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Collect source evidence without executing upstream code
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re, subprocess, tarfile, tempfile, urllib.request, zipfile
+          from collections import Counter
+
+          rev = 'fab30a46491a40f5e4c968b80e8a59acbbb91b53'
+          upstream = 'https://github.com/microsoft/onnxruntime.git'
+          output = pathlib.Path('evidence')
+          # Candidates for CPU/JSEP, including optional optimization libraries.
+          # This is not yet the final link-time inventory.
+          names = set('abseil_cpp date eigen flatbuffers json microsoft_gsl mp11 onnx protobuf re2 safeint dlpack fp16 fxdiv googlexnnpack psimd pthreadpool pytorch_cpuinfo'.split())
+          legal = re.compile(r'^(?:licen[cs]e|copying|copyright|notice|thirdpartynotices|patents)(?:[._-].*)?$', re.I)
+          spdx = re.compile(r'SPDX-License-Identifier:\s*([^\r\n*]+)', re.I)
+          results = []
+          with tempfile.TemporaryDirectory() as td:
+              root = pathlib.Path(td)
+              repo = root / 'ort'
+              subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+              subprocess.run(['git', '-C', str(repo), 'fetch', '--depth=1', upstream, rev], check=True)
+              def git(*args):
+                  return subprocess.check_output(['git', '-C', str(repo), *args])
+              assert git('rev-parse', 'FETCH_HEAD').decode().strip() == rev
+              manifest = git('show', 'FETCH_HEAD:cmake/deps.txt').decode()
+              (output/'deps.txt').write_text(manifest, encoding='utf-8')
+              (output/'upstream-revision.txt').write_text(rev+'\n', encoding='utf-8')
+              (output/'submodules.txt').write_bytes(git('ls-tree', '-r', 'FETCH_HEAD', 'cmake/external'))
+              for path in ('LICENSE','ThirdPartyNotices.txt','.gitmodules','js/web/package-lock.json','js/web/package.json','js/common/package-lock.json','js/package-lock.json','cmake/external/eigen.cmake','cmake/patches/eigen/s390x-build-werror.patch','cmake/patches/eigen/sse2-pcmp-lt-int64-sign.patch'):
+                  (output/('upstream-'+path.replace('/','__'))).write_bytes(git('show','FETCH_HEAD:'+path))
+              entries = {}
+              for line in manifest.splitlines():
+                  if not line.strip() or line.startswith('#'): continue
+                  name, url, sha1 = line.split(';')
+                  entries[name] = (url, sha1)
+              def scan(items, read):
+                  licenses, identifiers, flagged = {}, Counter(), []
+                  source_exts = {'.h','.hpp','.hh','.c','.cc','.cpp','.cxx','.inc','.inl','.js','.ts','.py','.rs','.cmake','.txt','.md'}
+                  for name, size in items:
+                      basename = pathlib.PurePosixPath(name).name
+                      if legal.fullmatch(basename) and size <= 2_000_000:
+                          licenses[name] = read(name, size).decode('utf-8', 'replace')
+                      if pathlib.PurePosixPath(name).suffix.lower() in source_exts and size:
+                          head = read(name, min(size, 16384)).decode('utf-8','replace')
+                          for ident in spdx.findall(head):
+                              ident = ident.strip().rstrip('/').strip()
+                              identifiers[ident] += 1
+                              if re.search(r'(?<![A-Za-z])(?:A?GPL|LGPL)(?:-|\b)', ident, re.I):
+                                  flagged.append({'path':name,'spdx':ident})
+                  return {'license_files':licenses,'spdx_counts':dict(identifiers),'copyleft_spdx_paths':flagged}
+              for name in sorted(names):
+                  item = {'name':name, 'status':'error'}
+                  try:
+                      url, expected = entries[name]
+                      if not url.startswith('https://'): raise ValueError('Unexpected source URL')
+                      archive = root / (name + '.archive')
+                      h1, h256 = hashlib.sha1(), hashlib.sha256()
+                      req = urllib.request.Request(url, headers={'User-Agent':'source-audit/1.0'})
+                      with urllib.request.urlopen(req, timeout=90) as response, archive.open('wb') as f:
+                          total = 0
+                          while chunk := response.read(1024*1024):
+                              total += len(chunk)
+                              if total > 500_000_000: raise ValueError('Archive exceeds size limit')
+                              h1.update(chunk); h256.update(chunk); f.write(chunk)
+                      item.update(url=url, expected_sha1=expected, actual_sha1=h1.hexdigest(), sha256=h256.hexdigest(), bytes=total)
+                      if h1.hexdigest() != expected.lower(): raise ValueError('SHA1 mismatch')
+                      if zipfile.is_zipfile(archive):
+                          with zipfile.ZipFile(archive) as z:
+                              def read(n, count):
+                                  with z.open(n) as f: return f.read(count)
+                              item.update(scan(((i.filename,i.file_size) for i in z.infolist() if not i.is_dir()),read))
+                      else:
+                          with tarfile.open(archive,'r:*') as t:
+                              # Read members in archive order; never extract paths to disk.
+                              licenses, identifiers, flagged = {}, Counter(), []
+                              for m in t:
+                                  if not m.isfile(): continue
+                                  def read(n,count):
+                                      with t.extractfile(m) as f: return f.read(count)
+                                  a=scan([(m.name,m.size)],read)
+                                  licenses.update(a['license_files']); identifiers.update(a['spdx_counts']); flagged.extend(a['copyleft_spdx_paths'])
+                              item.update(license_files=licenses,spdx_counts=dict(identifiers),copyleft_spdx_paths=flagged)
+                      item['status']='collected'
+                  except Exception as e:
+                      item['error']=str(e)
+                  finally:
+                      (root/(name+'.archive')).unlink(missing_ok=True)
+                  results.append({k:v for k,v in item.items() if k not in ('license_files','copyleft_spdx_paths')})
+                  (output/(name+'.json')).write_text(json.dumps(item,ensure_ascii=False,indent=2),encoding='utf-8')
+                  print(name, item['status'], 'license files:',len(item.get('license_files',{})), flush=True)
+              (output/'summary.json').write_text(json.dumps({'revision':rev,'scope':'candidate source audit, not a final SBOM','results':results},indent=2),encoding='utf-8')
+          PY
+      - name: Upload only documentary evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: source-audit-132
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 1
