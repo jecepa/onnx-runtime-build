@@ -1,0 +1,113 @@
+name: Build pinned WASM for linker audit (no model tests)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  audited-link:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Configure and build audited ONNX Runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          REV=fab30a46491a40f5e4c968b80e8a59acbbb91b53
+          EVIDENCE="$GITHUB_WORKSPACE/evidence"
+          BUILD="$RUNNER_TEMP/ort-config"
+          SRC="$RUNNER_TEMP/ort-source"
+          mkdir -p "$EVIDENCE" "$BUILD/Release/.cmake/api/v1/query"
+          touch "$BUILD/Release/.cmake/api/v1/query/codemodel-v2"
+          git init "$SRC"
+          git -C "$SRC" remote add origin https://github.com/microsoft/onnxruntime.git
+          git -C "$SRC" fetch --depth=1 origin "$REV"
+          git -C "$SRC" checkout --detach FETCH_HEAD
+          test "$(git -C "$SRC" rev-parse HEAD)" = "$REV"
+          git -C "$SRC" rev-parse HEAD > "$EVIDENCE/revision.txt"
+          git -C "$SRC" submodule update --init --recursive --depth=1
+          git -C "$SRC" submodule status --recursive > "$EVIDENCE/submodules.txt"
+          test "$(git -C "$SRC/cmake/external/emsdk" rev-parse HEAD)" = c0bb220cb6e6f4e0fabb6f6db9efd53390ef5e56
+          { cmake --version; ninja --version; python3 --version; node --version; } > "$EVIDENCE/tools.txt"
+          cd "$SRC"
+          python3 tools/ci_build/build.py --update --skip_tests --skip_submodule_sync \
+            --config Release --build_dir "$BUILD" --cmake_generator Ninja \
+            --build_wasm --use_jsep --enable_wasm_simd --enable_wasm_threads \
+            --disable_wasm_exception_catching --disable_rtti --emsdk_version 4.0.23 \
+            --cmake_extra_defines CMAKE_EXPORT_COMPILE_COMMANDS=ON EIGEN_BUILD_BTL=OFF \
+            "CMAKE_EXE_LINKER_FLAGS=-Wl,-Map=ort-wasm-link.map,--trace" \
+            2>&1 | tee "$EVIDENCE/configure.log"
+          cd "$BUILD/Release"
+          cp CMakeCache.txt compile_commands.json "$EVIDENCE/"
+          cp -r .cmake/api/v1/reply "$EVIDENCE/cmake-reply"
+          ninja -t commands onnxruntime_webassembly > "$EVIDENCE/planned-commands.txt"
+          ninja -t graph onnxruntime_webassembly > "$EVIDENCE/planned-graph.dot"
+          find "$BUILD" -type d -name '*-src' | sort > "$EVIDENCE/dependency-directories.txt"
+          cp "$SRC/cmake/deps.txt" "$EVIDENCE/"
+          cp "$SRC/LICENSE" "$SRC/ThirdPartyNotices.txt" "$EVIDENCE/"
+          grep -E '^(onnxruntime_USE_TELEMETRY|onnxruntime_USE_JSEP|onnxruntime_USE_WEBGPU|onnxruntime_BUILD_UNIT_TESTS|EIGEN_BUILD_BTL):' CMakeCache.txt > "$EVIDENCE/selected-options.txt"
+          grep -q '^onnxruntime_USE_TELEMETRY:BOOL=OFF$' CMakeCache.txt
+          grep -q '^onnxruntime_BUILD_UNIT_TESTS:BOOL=OFF$' CMakeCache.txt
+          grep -q '^onnxruntime_USE_JSEP:BOOL=ON$' CMakeCache.txt
+          grep -q '^onnxruntime_USE_WEBGPU:BOOL=OFF$' CMakeCache.txt
+          grep -q 'EIGEN_MPL2_ONLY' "$EVIDENCE/planned-commands.txt"
+          export SRC BUILD EVIDENCE
+          python3 - <<'PY'
+          import os, hashlib
+          from pathlib import Path
+          e = Path(os.environ["EVIDENCE"])
+          lines = (e / "planned-commands.txt").read_text().splitlines()
+          c = sorted(x.replace(os.environ["SRC"], "$SRC").replace(os.environ["BUILD"], "$BUILD")
+                     for x in lines if " -c " in x)
+          digest = hashlib.sha256(("\n".join(c) + "\n").encode()).hexdigest()
+          (e / "compile-plan-sha256.txt").write_text(digest + "\n")
+          if len(c) != 920 or digest != "d655ee378239b3075d0ef39f2bafd08089d804657dccff837e6ab3f0a13aeb73":
+              raise SystemExit("Compile plan differs from reviewed plan; no engine build performed")
+          if any("-DEIGEN_MPL2_ONLY" not in x for x in c):
+              raise SystemExit("Eigen license restriction missing")
+          if not any("-Wl,-Map=ort-wasm-link.map,--trace" in x and "-o ort-wasm-simd-threaded.jsep.mjs" in x for x in lines):
+              raise SystemExit("Link map/trace option missing")
+          PY
+          grep -q '^EIGEN_BUILD_BTL:BOOL=OFF$' CMakeCache.txt
+          SDK="$SRC/cmake/external/emsdk/upstream/emscripten"
+          "$SDK/em++" --version > "$EVIDENCE/emscripten-version.txt"
+          # Build the same JSEP target only, without building or executing unit tests.
+          rm -f ort-wasm-link.map
+          ninja -j2 -v onnxruntime_webassembly 2>&1 | tee "$EVIDENCE/build.log"
+          test -s ort-wasm-link.map
+          test -s ort-wasm-simd-threaded.jsep.wasm
+          test -s ort-wasm-simd-threaded.jsep.mjs
+          cp ort-wasm-link.map "$EVIDENCE/"
+          ninja -t deps > "$EVIDENCE/actual-ninja-deps.txt"
+          mkdir -p "$EVIDENCE/engine" "$EVIDENCE/legal"
+          cp ort-wasm-simd-threaded.jsep.{wasm,mjs} "$EVIDENCE/engine/"
+          # Preserve the source corresponding to MPL (including the applied upstream patches).
+          # This is a legal-evidence archive, not part of the runtime distribution.
+          tar -czf "$EVIDENCE/legal/eigen-patched-source.tar.gz" -C "$BUILD/Release/_deps" eigen3-src
+          cp -r "$SRC/cmake/patches/eigen" "$EVIDENCE/legal/eigen-patches"
+          for f in "$SDK/LICENSE" "$SDK/system/lib/libc/musl/COPYRIGHT" \
+                   "$SDK/system/lib/libcxx/LICENSE.TXT" "$SDK/system/lib/libcxxabi/LICENSE.TXT" \
+                   "$SDK/system/lib/compiler-rt/LICENSE.TXT" "$SDK/system/lib/libunwind/LICENSE.TXT"; do
+            if [ -f "$f" ]; then
+              rel="${f#"$SDK/"}"
+              mkdir -p "$EVIDENCE/legal/emscripten/$(dirname "$rel")"
+              cp "$f" "$EVIDENCE/legal/emscripten/$rel"
+            fi
+          done
+          # Enumerate cache archives as candidates; the link map and trace determine actual inclusion.
+          if [ -d "$SDK/cache" ]; then
+            find "$SDK/cache" -type f -name '*.a' -print0 | sort -z | xargs -0 -r sha256sum > "$EVIDENCE/sdk-archive-hashes.txt"
+          else
+            echo "SDK cache not found at expected path" > "$EVIDENCE/sdk-archive-hashes.txt"
+          fi
+          find "$BUILD/Release" -type f -name '*.a' -print0 | sort -z | xargs -0 -r sha256sum > "$EVIDENCE/build-archive-hashes.txt"
+          (cd "$EVIDENCE" && find engine legal -type f -print0 | sort -z | xargs -0 -r sha256sum > output-sha256.txt)
+      - name: Upload build and linker evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: audited-wasm-link-132
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 1
