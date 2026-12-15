@@ -1,0 +1,61 @@
+name: Inspect configured WASM build graph (no engine build)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  configure-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Configure pinned ONNX Runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          REV=fab30a46491a40f5e4c968b80e8a59acbbb91b53
+          EVIDENCE="$GITHUB_WORKSPACE/evidence"
+          BUILD="$RUNNER_TEMP/ort-config"
+          SRC="$RUNNER_TEMP/ort-source"
+          mkdir -p "$EVIDENCE" "$BUILD/Release/.cmake/api/v1/query"
+          touch "$BUILD/Release/.cmake/api/v1/query/codemodel-v2"
+          git init "$SRC"
+          git -C "$SRC" remote add origin https://github.com/microsoft/onnxruntime.git
+          git -C "$SRC" fetch --depth=1 origin "$REV"
+          git -C "$SRC" checkout --detach FETCH_HEAD
+          test "$(git -C "$SRC" rev-parse HEAD)" = "$REV"
+          git -C "$SRC" rev-parse HEAD > "$EVIDENCE/revision.txt"
+          git -C "$SRC" submodule update --init --recursive --depth=1
+          git -C "$SRC" submodule status --recursive > "$EVIDENCE/submodules.txt"
+          test "$(git -C "$SRC/cmake/external/emsdk" rev-parse HEAD)" = c0bb220cb6e6f4e0fabb6f6db9efd53390ef5e56
+          { cmake --version; ninja --version; python3 --version; node --version; } > "$EVIDENCE/tools.txt"
+          cd "$SRC"
+          python3 tools/ci_build/build.py --update --skip_tests --skip_submodule_sync \
+            --config Release --build_dir "$BUILD" --cmake_generator Ninja \
+            --build_wasm --use_jsep --enable_wasm_simd --enable_wasm_threads \
+            --disable_wasm_exception_catching --disable_rtti --emsdk_version 4.0.23 \
+            --cmake_extra_defines CMAKE_EXPORT_COMPILE_COMMANDS=ON EIGEN_BUILD_BTL=OFF \
+            2>&1 | tee "$EVIDENCE/configure.log"
+          cd "$BUILD/Release"
+          cp CMakeCache.txt compile_commands.json "$EVIDENCE/"
+          cp -r .cmake/api/v1/reply "$EVIDENCE/cmake-reply"
+          ninja -t commands onnxruntime_webassembly > "$EVIDENCE/planned-commands.txt"
+          ninja -t graph onnxruntime_webassembly > "$EVIDENCE/planned-graph.dot"
+          find "$BUILD" -type d -name '*-src' | sort > "$EVIDENCE/dependency-directories.txt"
+          cp "$SRC/cmake/deps.txt" "$EVIDENCE/"
+          cp "$SRC/LICENSE" "$SRC/ThirdPartyNotices.txt" "$EVIDENCE/"
+          grep -E '^(onnxruntime_USE_TELEMETRY|onnxruntime_USE_JSEP|onnxruntime_USE_WEBGPU|onnxruntime_BUILD_UNIT_TESTS|EIGEN_BUILD_BTL):' CMakeCache.txt > "$EVIDENCE/selected-options.txt"
+          grep -q '^onnxruntime_USE_TELEMETRY:BOOL=OFF$' CMakeCache.txt
+          grep -q '^onnxruntime_BUILD_UNIT_TESTS:BOOL=OFF$' CMakeCache.txt
+          grep -q '^onnxruntime_USE_JSEP:BOOL=ON$' CMakeCache.txt
+          grep -q '^onnxruntime_USE_WEBGPU:BOOL=OFF$' CMakeCache.txt
+          grep -q 'EIGEN_MPL2_ONLY' "$EVIDENCE/planned-commands.txt"
+      - name: Upload configuration evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: source-build-graph-132
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 1
