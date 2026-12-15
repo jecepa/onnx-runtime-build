@@ -1,0 +1,202 @@
+name: Audit actual WASM source includes (no engine build)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  configure-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Configure pinned ONNX Runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          REV=fab30a46491a40f5e4c968b80e8a59acbbb91b53
+          EVIDENCE="$GITHUB_WORKSPACE/evidence"
+          BUILD="$RUNNER_TEMP/ort-config"
+          SRC="$RUNNER_TEMP/ort-source"
+          mkdir -p "$EVIDENCE" "$BUILD/Release/.cmake/api/v1/query"
+          touch "$BUILD/Release/.cmake/api/v1/query/codemodel-v2"
+          git init "$SRC"
+          git -C "$SRC" remote add origin https://github.com/microsoft/onnxruntime.git
+          git -C "$SRC" fetch --depth=1 origin "$REV"
+          git -C "$SRC" checkout --detach FETCH_HEAD
+          test "$(git -C "$SRC" rev-parse HEAD)" = "$REV"
+          git -C "$SRC" rev-parse HEAD > "$EVIDENCE/revision.txt"
+          git -C "$SRC" submodule update --init --recursive --depth=1
+          git -C "$SRC" submodule status --recursive > "$EVIDENCE/submodules.txt"
+          test "$(git -C "$SRC/cmake/external/emsdk" rev-parse HEAD)" = c0bb220cb6e6f4e0fabb6f6db9efd53390ef5e56
+          { cmake --version; ninja --version; python3 --version; node --version; } > "$EVIDENCE/tools.txt"
+          cd "$SRC"
+          python3 tools/ci_build/build.py --update --skip_tests --skip_submodule_sync \
+            --config Release --build_dir "$BUILD" --cmake_generator Ninja \
+            --build_wasm --use_jsep --enable_wasm_simd --enable_wasm_threads \
+            --disable_wasm_exception_catching --disable_rtti --emsdk_version 4.0.23 \
+            --cmake_extra_defines CMAKE_EXPORT_COMPILE_COMMANDS=ON EIGEN_BUILD_BTL=OFF \
+            2>&1 | tee "$EVIDENCE/configure.log"
+          cd "$BUILD/Release"
+          cp CMakeCache.txt compile_commands.json "$EVIDENCE/"
+          cp -r .cmake/api/v1/reply "$EVIDENCE/cmake-reply"
+          ninja -t commands onnxruntime_webassembly > "$EVIDENCE/planned-commands.txt"
+          ninja -t graph onnxruntime_webassembly > "$EVIDENCE/planned-graph.dot"
+          find "$BUILD" -type d -name '*-src' | sort > "$EVIDENCE/dependency-directories.txt"
+          cp "$SRC/cmake/deps.txt" "$EVIDENCE/"
+          cp "$SRC/LICENSE" "$SRC/ThirdPartyNotices.txt" "$EVIDENCE/"
+          grep -E '^(onnxruntime_USE_TELEMETRY|onnxruntime_USE_JSEP|onnxruntime_USE_WEBGPU|onnxruntime_BUILD_UNIT_TESTS|EIGEN_BUILD_BTL):' CMakeCache.txt > "$EVIDENCE/selected-options.txt"
+          grep -q '^onnxruntime_USE_TELEMETRY:BOOL=OFF$' CMakeCache.txt
+          grep -q '^onnxruntime_BUILD_UNIT_TESTS:BOOL=OFF$' CMakeCache.txt
+          grep -q '^onnxruntime_USE_JSEP:BOOL=ON$' CMakeCache.txt
+          grep -q '^onnxruntime_USE_WEBGPU:BOOL=OFF$' CMakeCache.txt
+          grep -q 'EIGEN_MPL2_ONLY' "$EVIDENCE/planned-commands.txt"
+          export SRC BUILD EVIDENCE
+          "$SRC/cmake/external/emsdk/upstream/emscripten/em++" --version > "$EVIDENCE/emscripten-version.txt"
+          python3 - <<'PY'
+          import concurrent.futures as cf
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shlex
+          import subprocess
+          import tempfile
+
+          build = Path(os.environ["BUILD"]) / "Release"
+          src = Path(os.environ["SRC"])
+          evidence = Path(os.environ["EVIDENCE"])
+          planned = (evidence / "planned-commands.txt").read_text().splitlines()
+          commands = json.loads((build / "compile_commands.json").read_text())
+          outputs = set()
+          generators = []
+          for line in planned:
+              if " -c " in line:
+                  args = shlex.split(line)
+                  outputs.add(args[args.index("-o") + 1])
+              elif line.startswith("cd ") and (
+                  "/onnx/gen_proto.py " in line or "/protoc_binary-src/bin/protoc " in line
+              ):
+                  generators.append(line)
+          selected = [c for c in commands if c["output"] in outputs]
+          if len(selected) != len(outputs) or not selected:
+              raise RuntimeError("Incomplete target command mapping")
+          if len(generators) != 6:
+              raise RuntimeError(f"Unexpected protobuf generation commands: {len(generators)}")
+          # Only the six known upstream source/header-generation commands, not Ninja's build.
+          for line in generators:
+              subprocess.run(["bash", "-e", "-c", line], cwd=build, check=True)
+
+          def one(c):
+              a = shlex.split(c["command"])
+              if "-DEIGEN_MPL2_ONLY" not in a:
+                  return c["file"], [], "Missing EIGEN_MPL2_ONLY"
+              i = a.index("-o")
+              del a[i:i+2]
+              a.remove("-c")
+              with tempfile.TemporaryDirectory() as tmp:
+                  dep = Path(tmp) / "deps.d"
+                  try:
+                      p = subprocess.run(a + ["-M", "-MF", str(dep), "-MT", "audit"],
+                                         cwd=c["directory"], capture_output=True, text=True,
+                                         timeout=180)
+                      if p.returncode or not dep.is_file():
+                          return c["file"], [], f"exit={p.returncode}\n{p.stderr[-5000:]}"
+                      data = dep.read_text().replace("\\\n", " ")
+                      if not data.startswith("audit:"):
+                          return c["file"], [], "Unexpected dependency format"
+                      paths = sorted({str((Path(c["directory"]) / q).resolve())
+                                      for q in shlex.split(data.split(":", 1)[1])})
+                      if str(Path(c["file"]).resolve()) not in paths:
+                          return c["file"], paths, "Source missing from dependency output"
+                      return c["file"], paths, ""
+                  except Exception as e:
+                      return c["file"], [], str(e)
+
+          with cf.ThreadPoolExecutor(max_workers=2) as pool:
+              results = list(pool.map(one, selected))
+          errors = [{"source": s, "error": e} for s, _, e in results if e]
+          files = sorted({Path(p) for _, ps, _ in results for p in ps})
+          (evidence / "preprocess-errors.json").write_text(json.dumps(errors, indent=2))
+          # Record precise per-translation-unit inclusion; no generated engine is emitted.
+          with (evidence / "translation-units.jsonl").open("w") as out:
+              for s, ps, e in results:
+                  out.write(json.dumps({"source": s, "includes": ps, "error": e}) + "\n")
+
+          forbidden = re.compile(r"/(?:bench/btl|Archive|imapdl|SDL2?)(?:/|$)", re.I)
+          license_marker = re.compile(
+              r"SPDX-License-Identifier|GNU (?:Lesser |Affero )?General Public License|"
+              r"\b(?:AGPL|LGPL|GPL)(?:[- v]?[123])?\b|Microsoft Public License|"
+              r"Mozilla Public License|Apache License|Boost Software License|"
+              r"Permission is hereby granted|Redistribution and use|"
+              r"University of Illinois|public domain|Copyright",
+              re.I)
+          legal_name = re.compile(r"^(?:licen[cs]e|copying|copyright|notice|third[-_ ]?party[-_ ]?notices)(?:[._-].*)?$", re.I)
+          legal = set()
+          visited_dirs = set()
+          missing = []
+          bad = []
+          manifest = []
+          hits = []
+          roots = (src.resolve(), build.resolve())
+          for p in files:
+              if not p.is_file():
+                  missing.append(str(p))
+                  continue
+              if forbidden.search(str(p)):
+                  bad.append(str(p))
+              raw = p.read_bytes()
+              manifest.append({"path": str(p), "size": len(raw),
+                               "sha256": hashlib.sha256(raw).hexdigest()})
+              # Scan all actual dependencies, including header-only libraries.
+              if b"\x00" not in raw:
+                  for n, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+                      if license_marker.search(line):
+                          hits.append({"path": str(p), "line": n, "text": line[:800]})
+              for d in p.parents:
+                  if not any(d == r or r in d.parents for r in roots):
+                      break
+                  if d in visited_dirs:
+                      continue
+                  visited_dirs.add(d)
+                  for q in d.iterdir():
+                      if q.is_file() and legal_name.match(q.name):
+                          legal.add(q)
+          # Explicitly add SDK root notices, musl/LLVM runtime licenses and patched Eigen files.
+          sdk = src / "cmake/external/emsdk/upstream/emscripten"
+          for q in [sdk / "LICENSE", sdk / "system/lib/libc/musl/COPYRIGHT",
+                    sdk / "system/lib/libcxx/LICENSE.TXT",
+                    sdk / "system/lib/libcxxabi/LICENSE.TXT",
+                    sdk / "system/lib/compiler-rt/LICENSE.TXT",
+                    sdk / "system/lib/libunwind/LICENSE.TXT"]:
+              if q.is_file():
+                  legal.add(q)
+          legal_map = []
+          for q in sorted(legal):
+              raw = q.read_bytes()
+              digest = hashlib.sha256(raw).hexdigest()
+              dest = evidence / "licenses" / (digest + ".txt")
+              dest.parent.mkdir(exist_ok=True)
+              dest.write_bytes(raw)
+              legal_map.append({"path": str(q), "sha256": digest})
+          for name, obj in [("included-files.json", manifest), ("license-hits.json", hits),
+                            ("license-map.json", legal_map)]:
+              (evidence / name).write_text(json.dumps(obj, indent=2, ensure_ascii=False))
+          summary = {"selected_commands": len(selected), "successful": len(selected)-len(errors),
+                     "unique_files": len(files), "missing_files": missing,
+                     "forbidden_paths": bad, "license_files": len(legal),
+                     "license_hits": len(hits)}
+          (evidence / "preprocess-summary.json").write_text(json.dumps(summary, indent=2))
+          print(json.dumps(summary, indent=2))
+          if errors or bad or missing:
+              raise SystemExit("Preprocessor audit incomplete or prohibited path found")
+          PY
+      - name: Upload configuration evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: source-includes-audit-132
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 1
